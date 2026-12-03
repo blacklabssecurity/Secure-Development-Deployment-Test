@@ -157,11 +157,32 @@ results, and any unresolved or unsupported settings. A successful script run
 covers the managed checks it completed. Complete the manual checks before
 signing off on enforcement.
 
-## Local validation
+## Mock tests and baseline validation
 
 The mock suite uses a fixture instead of the installed GitHub CLI. It exercises
 dry-run, repeated apply, target and identity checks, API failures, unsupported
 features, and read-back or verification mismatches without accessing GitHub.
+On Windows, run the suite from Git Bash with `jq` on `PATH`. Use
+`python -m unittest discover -s tests -v` if native Python is exposed as
+`python`. The launcher uses the interpreter running the suite. Each test
+checks Bash's `gh` resolution, probes the fixture, and uses an empty
+`GH_CONFIG_DIR` with inherited GitHub CLI tokens removed. The suite checks
+that a missing interpreter produces no request and that the harness rejects a
+fallback `gh`. When an installed `gh` is available, the suite checks its
+resolution without executing it.
+
+The Baseline Validation workflow runs the mock suite in separate Linux and
+Windows Git Bash jobs on pull requests targeting `main` and pushes to
+`main`. The Windows job checks that it is running under Git Bash with native
+Windows Python 3.10.7. Check both job results on the pull request to verify both
+platforms. The required **Validate Secure Development Baseline** check runs
+independently.
+
+Each mock command has a 30-second limit on Linux and a 180-second limit on
+Windows. Set `HARDENING_MOCK_TIMEOUT_SECONDS` to a whole number from 1 to 600
+to override the per-command limit on a slower machine. The harness stops the
+command and its descendants on timeout. Set `HARDENING_MOCK_PROFILE=1` to
+print elapsed time and fixture request counts for each deployment invocation.
 
 ```bash
 python3 -m unittest discover -s tests -v
