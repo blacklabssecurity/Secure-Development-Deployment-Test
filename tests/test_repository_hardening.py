@@ -4,13 +4,51 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+
+from mock_process import run_bash
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "octocat/example"
 API_REPO = f"repos/{REPO}"
+TOKEN_NAMES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+TIMEOUT_ENV = "HARDENING_MOCK_TIMEOUT_SECONDS"
+# Keep Git Bash from rewriting API arguments passed to native Python.
+MOCK_LAUNCHER = """#!/bin/bash
+gh() {
+    if [[ ! -x $MOCK_GH_PYTHON ]]; then
+        printf '%s\n' 'Mock gh Python interpreter is missing or not executable.' >&2
+        return 127
+    fi
+    MSYS2_ARG_CONV_EXCL='*' "$MOCK_GH_PYTHON" -I -S "$MOCK_GH_SCRIPT" "$@"
+}
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    gh "$@"
+fi
+"""
+# Let Bash prepend a POSIX directory to its own PATH on every invocation.
+WITH_MOCK_GH = """
+set -e
+mock="$(pwd -P)/bin/gh"
+export PATH="${mock%/*}:$PATH"
+hash -r
+resolved=$(command -v gh || :)
+if [[ $(type -t gh) != file || $resolved != "$mock" ]]; then
+    printf 'Refusing to run: expected mock gh at %s, resolved %s\n' "$mock" "${resolved:-<missing>}" >&2
+    exit 125
+fi
+# Keep exercising the executable in the probe. The scripts use the same launcher
+# as a Bash function, eliminating a shell process per API request.
+if [[ $1 != gh ]]; then
+    source "$mock"
+    export -f gh
+fi
+exec "$@"
+"""
 MERGE = {
     "allow_squash_merge": True, "allow_merge_commit": False,
     "allow_rebase_merge": False, "allow_auto_merge": False,
@@ -33,37 +71,181 @@ EXPECTED_WRITES = [
 ]
 
 
+def command_timeout(env):
+    default = "180" if sys.platform == "win32" else "30"
+    value = env.get(TIMEOUT_ENV, default)
+    try:
+        seconds = int(value)
+        if 1 <= seconds <= 600:
+            return seconds
+    except ValueError:
+        pass
+    raise ValueError(f"{TIMEOUT_ENV} must be a whole number of seconds from 1 to 600")
+
+
 class RepositoryHardeningTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        directory = tempfile.TemporaryDirectory(prefix="mock gh ")
         self.addCleanup(directory.cleanup)
         self.state = Path(directory.name)
         bin_path = self.state / "bin"
         bin_path.mkdir()
-        mock = bin_path / "gh"
-        shutil.copyfile(ROOT / "tests/fixtures/gh", mock)
-        mock.chmod(0o700)
-        self.env = {
-            **os.environ,
-            "MOCK_GH_STATE": str(self.state),
-            "PATH": f"{bin_path}{os.pathsep}{os.environ['PATH']}",
+        self.mock = bin_path / "gh"
+        self.mock.write_bytes(MOCK_LAUNCHER.encode("ascii"))
+        self.mock.chmod(0o700)
+        config_path = self.state / "gh-config"
+        config_path.mkdir()
+        self.bash = shutil.which("bash")
+        self.assertIsNotNone(self.bash, "Bash is required (use Git Bash on Windows)")
+        self.timeout = command_timeout(os.environ)
+        self.env = self.mock_env(os.environ)
+        probe = self.probe_mock(self.env)
+        self.assertEqual(probe.returncode, 0, f"Mock gh probe failed:\n{probe.stdout}{probe.stderr}")
+        log = self.state / "requests"
+        self.assertTrue(log.is_file(), "Mock gh probe did not create the requests log")
+        self.assertEqual(log.read_text().splitlines(), [f"GET {API_REPO}"])
+        self.assertEqual(json.loads(probe.stdout)["full_name"], REPO)
+        log.unlink()
+
+    def mock_env(self, parent):
+        return {
+            **{
+                name: value for name, value in parent.items()
+                if name not in {"BASH_ENV", "ENV", "GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+                and not name.startswith(("GH_", "BASH_FUNC_"))
+            },
+            "MOCK_GH_STATE": self.state.as_posix(),
+            "MOCK_GH_PYTHON": Path(sys.executable).as_posix(),
+            "MOCK_GH_SCRIPT": (ROOT / "tests/fixtures/mock_gh.py").as_posix(),
+            "GH_CONFIG_DIR": (self.state / "gh-config").as_posix(),
             "GH_DEBUG": "api",
+            "GH_PROMPT_DISABLED": "1",
         }
-        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
-            self.env.pop(name, None)
+
+    def probe_mock(self, env):
+        return self.run_with_mock(
+            "gh", "api", "--hostname", "github.com", "--method", "GET", API_REPO,
+            env={**env, "GH_DEBUG": ""},
+        )
+
+    def run_with_mock(self, *command, env):
+        return self.run_bash(WITH_MOCK_GH, *command, env=env)
+
+    def run_bash(self, script, *args, env):
+        return run_bash(self.bash, script, args, cwd=self.state, env=env, timeout=self.timeout)
 
     def call_script(self, script, *flags, expected=0):
-        run = subprocess.run(
-            ["bash", str(ROOT / f"scripts/{script}-repository.sh"), "--repo", REPO, *flags],
-            cwd=self.state,
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        profile = os.environ.get("HARDENING_MOCK_PROFILE") == "1"
+        log = self.state / "requests"
+        previous_requests = len(log.read_bytes().splitlines()) if profile and log.exists() else 0
+        started = time.monotonic()
+        try:
+            run = self.run_with_mock(
+                Path(self.bash).as_posix(), "--noprofile", "--norc",
+                (ROOT / f"scripts/{script}-repository.sh").as_posix(),
+                "--repo", REPO, *flags, env=self.env,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail(f"{script}-repository.sh exceeded the {self.timeout}s mock command timeout. "
+                      f"Adjust {TIMEOUT_ENV} for slower runners.")
+        finally:
+            if profile:
+                requests = len(log.read_bytes().splitlines()) if log.exists() else 0
+                print(f"{self._testMethodName}: {script} {' '.join(flags)} "
+                      f"in {time.monotonic() - started:.2f}s, {requests - previous_requests} mock requests",
+                      file=sys.stderr, flush=True)
         output = run.stdout + run.stderr
         self.assertEqual(run.returncode, expected, output)
         return output
+
+    def test_missing_mock_refuses_to_run_with_fallback_gh(self):
+        self.mock.unlink()
+        fallback = self.state / "fallback"
+        fallback.mkdir()
+        decoy = fallback / "gh"
+        decoy.write_bytes(b"#!/bin/sh\n: > fallback-invoked\n")
+        decoy.chmod(0o700)
+        env = {**self.env, "PATH": os.pathsep.join((str(fallback), self.env["PATH"]))}
+        run = self.run_with_mock("gh", env=env)
+        self.assertEqual(run.returncode, 125, run.stdout + run.stderr)
+        self.assertIn("/fallback/gh", run.stderr.replace("\\", "/"))
+        self.assertFalse((self.state / "fallback-invoked").exists())
+
+    def test_fixture_resolution_precedes_installed_gh(self):
+        run = self.run_bash("command -v gh", env=self.env)
+        if run.returncode == 1:
+            self.skipTest("No installed gh on Bash PATH")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        installed_gh = run.stdout.strip()
+        probe = self.probe_mock(self.env)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual((self.state / "requests").read_text().splitlines(), [f"GET {API_REPO}"])
+
+        self.mock.unlink()
+        # Use a harmless command even if the guard regresses. Never start the installed CLI.
+        refused = self.run_with_mock(Path(self.bash).as_posix(), "-c", "exit 0", env=self.env)
+        self.assertEqual(refused.returncode, 125, refused.stdout + refused.stderr)
+        self.assertIn(f"resolved {installed_gh}", refused.stderr)
+
+    def test_missing_interpreter_stops_before_request(self):
+        env = {**self.env, "MOCK_GH_PYTHON": (self.state / "missing python.exe").as_posix()}
+        probe = self.probe_mock(env)
+        self.assertEqual(probe.returncode, 127, probe.stdout + probe.stderr)
+        self.assertIn("Mock gh Python interpreter is missing or not executable.", probe.stderr)
+        self.assertFalse((self.state / "requests").exists())
+
+    def test_deployment_bash_imports_mock_launcher(self):
+        run = self.run_with_mock(
+            Path(self.bash).as_posix(), "--noprofile", "--norc", "-c",
+            '[[ $(type -t gh) == function ]] && GH_DEBUG= gh api --hostname github.com --method GET "$1"',
+            "mock-gh", API_REPO, env=self.env,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((self.state / "requests").read_text().splitlines(), [f"GET {API_REPO}"])
+
+    def test_mock_command_timeout_is_bounded(self):
+        self.assertEqual(command_timeout({TIMEOUT_ENV: "1"}), 1)
+        self.assertEqual(command_timeout({TIMEOUT_ENV: "600"}), 600)
+        for value in ("", "0", "-1", "601", "inf", "1.5"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, TIMEOUT_ENV):
+                command_timeout({TIMEOUT_ENV: value})
+
+    def test_mock_timeout_terminates_descendants(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run_bash(
+                self.bash,
+                '( : > child-ready; sleep 8; : > child-survived ) & wait',
+                (), cwd=self.state, env=self.env, timeout=5,
+            )
+        self.assertTrue((self.state / "child-ready").exists())
+        time.sleep(4)
+        self.assertFalse((self.state / "child-survived").exists())
+
+    def test_child_uses_empty_config_and_drops_inherited_credentials(self):
+        inherited_config = self.state / "inherited config"
+        inherited_config.mkdir()
+        inherited_hosts = inherited_config / "hosts.yml"
+        inherited_hosts.write_text("synthetic host config\n")
+        env = self.mock_env({
+            **os.environ,
+            **dict.fromkeys(TOKEN_NAMES, "synthetic token"),
+            "GH_CONFIG_DIR": inherited_config.as_posix(),
+            "GH_HOST": "example.invalid",
+        })
+        run = self.run_with_mock(
+            Path(sys.executable).as_posix(), "-c",
+            "import json, os, sys; from pathlib import Path; "
+            "config = Path(os.environ['GH_CONFIG_DIR']); "
+            "print(json.dumps([str(config), list(config.iterdir()), "
+            "[name for name in sys.argv[1:] if name in os.environ]]))",
+            *TOKEN_NAMES, "GH_HOST", env=env,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        path, entries, inherited = json.loads(run.stdout)
+        self.assertEqual(Path(path), self.state / "gh-config")
+        self.assertEqual(entries, [])
+        self.assertEqual(inherited, [])
+        self.assertEqual(inherited_hosts.read_text(), "synthetic host config\n")
 
     def writes(self):
         log = self.state / "requests"
